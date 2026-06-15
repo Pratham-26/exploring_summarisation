@@ -76,3 +76,29 @@ def build_argv(phase: str, cfg: ServeConfig) -> list[str]:
     if phase == "mtp":
         argv += ["--spec-type", "draft-mtp", "--spec-draft-n-max", "4"]
     return argv
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--phase", choices=["baseline", "mtp"], required=True)
+    ap.add_argument("--dry-run", action="store_true",
+                    help="print the exact command and exit without running it")
+    args = ap.parse_args()
+
+    cfg = ServeConfig.from_env()
+    argv = build_argv(args.phase, cfg)
+    pretty = " ".join(shlex.quote(a) for a in argv)
+    print(f"[serve_llamacpp] phase={args.phase}\n[serve_llamacpp] running:\n  {pretty}", flush=True)
+    if args.dry_run:
+        return 0
+    try:
+        proc = subprocess.run(argv)
+        return proc.returncode
+    except FileNotFoundError:
+        print(f"[serve_llamacpp] binary not found: {cfg.bin_path!r} "
+              f"(set LLAMA_SERVER_BIN in .env)", file=sys.stderr)
+        return 127
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
