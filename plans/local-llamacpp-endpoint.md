@@ -121,6 +121,30 @@ RTX 4050 Laptop + CUDA 12.4 build, `UD-Q4_K_XL`, `-c 32768 --parallel 2`, KV `q8
 
 **Locked config going into Phase 3:** `--phase mtp` (MTP **on**), `--reasoning off`, KV `q8_0`. Slot count is what Phase 3 now sweeps. Headroom remaining: 6141 − 4254 ≈ **1887 MiB**.
 
+### Phase 3 results + locked config (Task 11, slot sweep, MTP on)
+
+| slots (`--parallel`) | load tok/s (c=N) | load latency p50 | load TTFT p50 | VRAM peak | failures |
+|---|---|---|---|---|---|
+| 2 | 270 | 1.80s | 0.222s | 4254 | 0 |
+| **3 (chosen)** | **404** | 2.64s | 0.224s | 4173 | 0 |
+| 4 | 399 | 3.10s | 0.334s | 4207 | 0 |
+
+**Verdict: lock at 3 slots.** Throughput peaks at 3 slots (404 tok/s, +50% over 2 slots); 4 slots adds latency and TTFT regression for **zero** throughput gain. The constraint is **GPU compute saturation, not VRAM** — memory was never the limiter (all configs sit at ~4.2 GB, ~1.9 GB headroom). The original "is 6 GB enough?" worry is settled: comfortably, even with MTP + 3 slots.
+
+**Final locked config (recorded in `.env`):**
+
+| param | value |
+|---|---|
+| `LLAMA_SERVER_BIN` | `C:\Users\prath\AppData\Local\llama-cuda\llama-server.exe` (CUDA 12.4, b9637) |
+| `LLAMA_QUANT` | `UD-Q4_K_XL` |
+| `LLAMA_PARALLEL` | **3** |
+| `LLAMA_CTX_TOTAL` | 32768 (→ 10922 tokens/slot) |
+| `LLAMA_KV_TYPE` | `q8_0` |
+| `LLAMA_NGL` | 999 (full GPU offload) |
+| `LLAMA_REASONING` | `off` |
+| MTP | **on** (`--phase mtp` → `--spec-type draft-mtp --spec-draft-n-max 4`) |
+| Launch | `scripts/serve_llamacpp.py --phase mtp` (foreground) or `scripts/serve-detached.ps1 -Phase mtp -Parallel 3` (backgrounded, tool-safe) |
+
 ---
 
 ## llama-server invocation
