@@ -104,6 +104,23 @@ RTX 4050 Laptop + CUDA 12.4 build, `UD-Q4_K_XL`, `-c 32768 --parallel 2`, KV `q8
 
 **Go/no-go for Phase 2:** **GO.** 0 failures; headroom = 6141 − 4154 ≈ **1990 MiB**, against a ~1.3 GB MTP drafter need. Tight under load but feasible; the partial-offload fallback (`-ngl < 999`) is ready if Phase 2 OOMs. Concurrency-2 yields ~1.55× serial throughput for modest latency cost — good scaling on the small model.
 
+### Phase 2 results + verdict (Task 10, +MTP, 2 slots)
+
+`--spec-type draft-mtp --spec-draft-n-max 4` added; drafter `mtp-gemma-4-E2B-it.gguf` auto-loaded from `-hf` (verified in log); `thinking = 0` preserved; drafter KV is `f16`:
+
+| metric | baseline | +MTP | delta |
+|---|---|---|---|
+| VRAM peak | 4154 | 4254 | **+100 MiB** |
+| throughput serial (c=1) | 163 | 266 | **1.63×** |
+| **latency p50 serial** | 2.24s | **1.14s** | **~halved** |
+| throughput load (c=2) | 253 | 270 | 1.07× |
+| latency p50 load (c=2) | 2.66s | 1.80s | lower |
+| failures | 0 | 0 | — |
+
+**Verdict: KEEP MTP.** The original decision rule (≥1.3× load-throughput at ≤+0.5 GB VRAM) technically failed on load-throughput (1.07×), but the data showed the rule targeted the wrong metric: **MTP's benefit is per-request latency (~halved), not saturated aggregate throughput** (at c=2 the GPU is already busy, so spec-decode adds little on top). For the actual `DSPY_RLM_LM` workload — the RLM inner loop makes many largely *sequential* calls where latency dominates wall-clock — the latency halving at +100 MiB is the valuable trade. **Decision rule revised:** weigh per-request latency and serial throughput, not just saturated load-throughput.
+
+**Locked config going into Phase 3:** `--phase mtp` (MTP **on**), `--reasoning off`, KV `q8_0`. Slot count is what Phase 3 now sweeps. Headroom remaining: 6141 − 4254 ≈ **1887 MiB**.
+
 ---
 
 ## llama-server invocation
