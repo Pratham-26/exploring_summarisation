@@ -1,0 +1,249 @@
+# Local llama.cpp Endpoint — Gemma 4 E2B QAT (sub-LM for TraceDigest)
+
+> Research design & plan. This is the spec-level document; a granular task-by-task
+> implementation plan can be derived from it via the writing-plans skill when ready.
+
+**Goal:** Stand up a local, OpenAI-compatible `llama.cpp` (`llama-server`) endpoint serving `unsloth/gemma-4-E2B-it-qat-GGUF` for use as TraceDigest's `DSPY_RLM_LM` (the cheaper coding-tuned sub-LM that drives the RLM inner REPL). General-purpose enough for any OpenAI-compatible client, but tuned and profiled around the sub-LM workload.
+
+**One-line identity:** *A local Gemma 4 E2B endpoint, staged up under a 6 GB GPU constraint — measure first, then add MTP and parallelism from data.*
+
+---
+
+## How we got here (context)
+
+- **Original idea (dropped):** serve the model with **vLLM**. Dropped because the model is a **GGUF** release (`unsloth/...-qat-GGUF`) and vLLM's primary format is HuggingFace `safetensors`/compressed-tensors. vLLM's GGUF support is limited and not the intended path for this checkpoint.
+- **Pivot:** use **`llama.cpp` (`llama-server`)** — the native runtime for GGUF, and the path the model card itself documents. It also ships **MTP (Multi-Token Prediction) speculative-decoding** support, which was a stated reason for choosing llama.cpp.
+- **Hardware reality (the central constraint):** a **6 GB NVIDIA GPU** with **system contention** (the GPU also drives the OS/display, so usable VRAM is < 6 GB). This makes "4-way parallel + MTP + multimodal" infeasible at once and forces a **measurement-driven, staged rollout** rather than a fixed launch config.
+- **Scope refinement:** workload is **text-only** (the RLM sub-LM writes Python to probe traces — no image/audio). Multimodal build is explicitly out of scope for now.
+- **Thinking mode:** **OFF.** For the E2B variant, omitting the `<|think|>` token from the system prompt *fully* disables thinking (unlike the larger Gemma 4 variants, which still emit empty thought tags). This is a prompt-side contract, not a server flag — see "Thinking-OFF contract" below.
+
+---
+
+## The model
+
+**Checkpoint:** [`unsloth/gemma-4-E2B-it-qat-GGUF`](https://huggingface.co/unsloth/gemma-4-E2B-it-qat-GGUF) (Apache-2.0; derived from `google/gemma-4-E2B-it`).
+
+**Quantization chosen:** `UD-Q4_K_XL` (Unsloth Dynamic 2.0, ~2.62 GB). This is the card's recommended ready-to-deploy quant and a good quality/size trade-off for a memory-constrained GPU. Alternatives available in-repo (fallback if VRAM is tight): `UD-Q2_K_XL` (~2.19 GB, smaller), `Q8_0`, `BF16`/`F16` (larger). Exact sizes for the larger quants to be confirmed from the repo's file listing at install time — only `UD-Q4_K_XL` and `UD-Q2_K_XL` sizes are relied on in the budget above.
+
+**Relevant Gemma 4 E2B specs (from the card):**
+
+| Property | Value |
+|---|---|
+| Effective parameters | 2.3B (5.1B with embeddings) |
+| Layers | 35 |
+| Sliding window | 512 tokens (hybrid local + global attention) |
+| Context window | up to 128K tokens |
+| Modalities supported by weights | Text, Image, Audio — **we use Text only** |
+| Recommended sampling | `temperature=1.0, top_p=0.95, top_k=64` (server default; DSPy overrides per call) |
+| Thinking trigger | `<|think|>` token at start of system prompt — **we omit it (OFF)** |
+| Native system role | Yes (Gemma 4 improvement over Gemma 3) |
+
+---
+
+## Architecture & data flow
+
+```
+TraceDigest RLM inner loop  ──(OpenAI HTTP)──►  llama-server (127.0.0.1:8080)
+  (dspy.LM, DSPY_RLM_LM)                            │
+                                                    ├─ Gemma 4 E2B  (UD-Q4_K_XL)
+                                                    ├─ MTP drafter  (Phase 2+ only)
+                                                    └─ N parallel slots (2 → from data)
+```
+
+The endpoint is a generic OpenAI-compatible server (any tool/editor can hit `/v1/chat/completions`), but its tuning, profiling workload, and DSPy integration are oriented to the sub-LM role: many short, code-centric calls.
+
+**DSPy wiring (`.env`):**
+
+```
+DSPY_RLM_LM=openai/gemma-4-e2b-local
+OPENAI_BASE_URL=http://127.0.0.1:8080/v1
+OPENAI_API_KEY=none
+```
+
+`gemma-4-e2b-local` is just a model-name string the client sends; the server ignores it (only one model is loaded). The name is deliberately not a real hosted model, so a misconfigured base URL fails fast rather than silently hitting a cloud API.
+
+---
+
+## Hardware budget (6 GB GPU, contended)
+
+Order-of-magnitude VRAM estimate for the loaded server, before any KV cache:
+
+| Component | Estimate |
+|---|---|
+| Model weights (`UD-Q4_K_XL`) | ~2.6 GB |
+| MTP drafter (`mtp-gemma-4-E2B-it.gguf`, Q4_0) | ~1.3 GB (Phase 2 only) |
+| CUDA context + runtime overhead | ~0.5 GB |
+| **Subtotal (Phase 1, no MTP)** | **~3.1 GB** |
+| **Subtotal (Phase 2, +MTP)** | **~4.4 GB** |
+
+These are estimates to be confirmed empirically in Phase 1; they drive the KV-cache budget. With KV quantized to `q8_0` (~half of FP16), the remaining budget on a contended 6 GB card covers ~2 slots at moderate per-slot context in Phase 1, and is tight once MTP is added in Phase 2 — which is exactly why slot count and context are tuned from data in Phase 3, not fixed upfront.
+
+---
+
+## Staged rollout (measurement-driven)
+
+| Phase | Slots | MTP | Goal | Success criteria |
+|---|---|---|---|---|
+| **1 — Baseline** | 2 | off | Stand up the server; measure the floor | `/v1/chat/completions` responds correctly; profiler writes a baseline report (output tok/s aggregate + per-request, TTFT, p50/p95 latency, VRAM peak, error rate) |
+| **2 — +MTP** | 2 | on | Re-profile with speculative decoding | Comparison report vs Phase 1; **decision rule — keep MTP if ≥ 1.3× throughput at ≤ +0.5 GB VRAM peak**, otherwise revert to baseline |
+| **3 — Upscale** | from data | from data | Tune slot count and per-slot context | Pick the highest slot count in {2, 3, 4} with < 2× TTFT regression and no OOM under a soak test; `uv run python scripts/summarize_one.py` runs end-to-end against the endpoint |
+
+The decision rule and thresholds are **starting points** — revise them once Phase 1 data is in hand.
+
+---
+
+## llama-server invocation
+
+### Phase 1 (baseline)
+
+Mirrors the model card's recommended command, with KV quantization added to respect the 6 GB budget:
+
+```
+llama-server \
+  -hf unsloth/gemma-4-E2B-it-qat-GGUF:UD-Q4_K_XL \
+  -ngl 999 -fa on \
+  -c 32768 --parallel 2 \
+  --cache-type-k q8_0 --cache-type-v q8_0 \
+  --host 127.0.0.1 --port 8080 \
+  --jinja -t 4
+```
+
+### Phase 2 (delta only)
+
+Add speculative decoding (drafter is auto-discovered from `-hf` per the card; no `--model-draft`):
+
+```
+  --spec-type draft-mtp --spec-draft-n-max 4
+```
+
+### Flags to verify at implementation time
+
+> Per the project's "don't claim correctness you haven't verified" rule, the following are **flagged for verification** against the installed `llama.cpp` version, not asserted here:
+
+- **`-c` / `--ctx-size` semantics with `--parallel > 1`** — is `-c` the *total* KV budget split across slots, or *per-slot*? (Affects the number to pass.) Confirm from `llama-server --help` and a runtime check.
+- **`-t` / `--threads** — sensible CPU-thread budget for the host (default of 4 above is a placeholder).
+- **MTP drafter resolution via `-hf`** — the card says it is auto-discovered; confirm by checking the server log for a drafter-load line on Phase 2 startup.
+- **`--jinja` + the Gemma 4 E2B chat template** — confirm correct chat formatting (system/user/assistant roles, no `<|think|>` injected).
+
+If any flag differs in the installed version, the launcher (below) is updated and the change recorded here.
+
+---
+
+## Thinking-OFF contract
+
+For the **E2B variant**, thinking is **fully disabled** by omitting the `<|think|>` token from the system prompt. (For larger Gemma 4 variants, the token's absence still leaves empty `<|channel>thought\n<channel|>` tags; E2B does not — per the card.)
+
+This makes "thinking OFF" a **prompt-side contract**, enforced in three places:
+
+1. **Launcher (`serve_llamacpp.py`)** — does not pass any thinking-related flag; the default chat template (via `--jinja`) does not inject `<|think|>`.
+2. **Profiler (`profile_endpoint.py`)** — canned prompts and replayed call logs must not contain `<|think|>`.
+3. **DSPy config** — the TraceDigest RLM sub-LM system prompt must not include `<|think|>`. This is owned by the TraceDigest program config, not this endpoint spec, but is called out here as a hard dependency.
+
+If a later phase wants thinking on, it is enabled purely by adding the token on the DSPy side — no server restart required.
+
+---
+
+## Profiling methodology
+
+- **Tool:** `scripts/profile_endpoint.py` (uv/Python; matches the existing flat `scripts/` convention). Uses the `openai` client to issue concurrent requests against `127.0.0.1:8080/v1`.
+- **VRAM measurement:** polls `nvidia-smi --query-gpu=memory.used --format=csv` via `subprocess` (no extra dependency; avoids `pynvml`). Samples on a timer during the run and records the peak.
+- **Workload:**
+  - **Phase 1** — a small canned set of RLM-style prompts (a chunk of agent trace + "write Python to extract X"). Short prompts (~1–4K tokens), short code completions (~200–800 tokens), reflecting the real sub-LM call shape.
+  - **Phase 2+** — **replays real sub-LM calls** captured by the project's existing `CallLogger` from `runs/calls/*.jsonl`. This reuses infra already in the repo and measures the actual production workload rather than a synthetic one.
+- **Metrics recorded (per phase):** aggregate and per-request output tokens/sec, time-to-first-token (TTFT), p50/p95 end-to-end latency, VRAM peak, error/OOM rate, slot utilization.
+- **Concurrency ramp:** each phase runs at 1, then N (N = current slot count) concurrent requests, so single-request latency and saturated throughput are both captured.
+- **Outputs:** a JSON blob + a Markdown report under `runs/profiling/<phase>-<timestamp>/` (gitignored, consistent with the existing `runs/` convention).
+
+---
+
+## Server launch script
+
+**`scripts/serve_llamacpp.py`** — a phase-aware Python launcher that keeps everything in the uv/Python world and reads tunables from `.env`. It:
+
+1. Resolves `llama-server` binary path (env-overridable).
+2. Builds the argv from `--phase {baseline,mtp}` plus env-driven params (port, host, threads, KV type, per-slot context, slot count).
+3. **Prints the exact command it is about to run** (transparency / debuggability — the literal binary + flags are always visible).
+4. Shells out to the native `llama-server`, forwarding its stdout/stderr.
+
+Run as: `uv run python scripts/serve_llamacpp.py --phase baseline` (or `--phase mtp`).
+
+Rationale for a Python launcher over a raw `.ps1`: configurability via `.env`, phase selection, and consistency with the all-Python `scripts/` directory — while still surfacing the real underlying command for debugging.
+
+---
+
+## llama.cpp install (Windows + CUDA)
+
+- **Primary path:** pre-built CUDA release binary from the `llama.cpp` releases page (fastest route to the first profile). Verify `llama-server --version` runs and reports CUDA.
+- **Fallback path:** build from source with CMake + CUDA Toolkit (only if a required flag, e.g. a specific MTP option, is absent from the pre-built binary).
+- **Pre-flight:**
+  - CUDA runtime/toolkit present and visible to the binary.
+  - HuggingFace auth: the unsloth GGUF repo is Apache-2.0 and *likely ungated*, but the underlying `google/gemma-4` line may require a license acceptance that can cause a 401 on derivative pulls. Handle with `huggingface-cli login` using the token from `.env` (the project already depends on `huggingface-hub`); if the `-hf` pull 401s, accept the license on the base model page and retry.
+  - Binary path recorded in `.env` (consumed by the launcher).
+
+### Verified install findings (Task 7)
+
+Recorded so the verified facts aren't lost:
+
+- **GPU:** NVIDIA GeForce RTX 4050 Laptop GPU, **6140 MiB total, ~5072 MiB free** (system/display uses ~1072 MiB). Confirms the contended-6 GB budget: only ~5 GB is actually usable, tightening the Phase 2 MTP fit further.
+- **Driver:** 591.74, supporting **CUDA up to 13.1** → the **CUDA 12.4** prebuilt build is compatible; the **CUDA 13.3** build is not (needs a newer driver).
+- **Binary chosen:** prebuilt `llama-b9637-bin-win-cuda-12.4-x64.zip` (b9637) at `C:\Users\prath\AppData\Local\llama-cuda\llama-server.exe`.
+- **CUDA runtime DLLs ship separately:** the build zip does NOT bundle `cudart64_12.dll`; the matching `cudart-llama-bin-win-cuda-12.4-x64.zip` must be extracted into the same folder. Without it, `--list-devices` shows no CUDA device (silent CPU fallback). After adding cudart: `CUDA0: NVIDIA GeForce RTX 4050 Laptop GPU (6140 MiB, 5072 MiB free)`.
+- **winget gotcha:** `winget install ggml.llamacpp` installs a **Vulkan** build (`llama-b9637-bin-win-vulkan-x64.zip`), not CUDA. Vulkan would run on the NVIDIA GPU but is slower and has uncertain `-fa`/MTP support — rejected in favour of the CUDA prebuilt above.
+- **Flags present in b9637 (verified):** `-fa/--flash-attn`, `--spec-type` (accepts `draft-mtp`), `--spec-draft-n-max`, `-hf`. So the launcher's argv (Tasks 2–3) is valid as-written for this version.
+- **`LLAMA_SERVER_BIN` set** in the real `.env` (gitignored); `.env.example` committed as the template.
+
+---
+
+## Proposed file structure
+
+```
+exploring_summarisation/
+├── plans/
+│   ├── code-summarization.md          # existing
+│   └── local-llamacpp-endpoint.md     # NEW — this file
+├── scripts/
+│   ├── load_traces.py                 # existing
+│   ├── summarize_one.py               # existing
+│   ├── serve_llamacpp.py              # NEW — phase-aware launcher
+│   └── profile_endpoint.py            # NEW — profiler
+└── runs/
+    └── profiling/                     # NEW (gitignored) — phase reports
+        └── <phase>-<timestamp>/
+```
+
+**New pyproject dependency:** `openai>=1.0` (used by the profiler client; the launcher shells out and needs no extra dep). Add to `[project].dependencies` to match the existing flat-deps style.
+
+**`.env` additions (gitignored already):** `LLAMA_SERVER_BIN`, `LLAMA_HOST`, `LLAMA_PORT`, `LLAMA_THREADS`, `LLAMA_KV_TYPE`, `LLAMA_CTX_PER_SLOT`, `LLAMA_PARALLEL`, plus the `OPENAI_BASE_URL` / `OPENAI_API_KEY` / `DSPY_RLM_LM` entries shown in the data-flow section.
+
+---
+
+## Pipeline / milestones
+
+1. **Install + smoke test** — get `llama-server` running on Windows+CUDA; pull the model via `-hf`; confirm a single `/v1/chat/completions` round-trip returns a clean (non-thinking) completion.
+2. **Launcher** — `serve_llamacpp.py` (`--phase baseline`) with `.env`-driven params and the printed-command transparency behaviour.
+3. **Phase 1 profile** — `profile_endpoint.py` on canned RLM-style prompts; produce the baseline report; **empirically confirm the VRAM budget and `-c`/`--parallel` semantics**.
+4. **Phase 2 profile** — flip to `--phase mtp`; re-profile; apply the decision rule; record the verdict.
+5. **Phase 3 upscale** — sweep slot count {2, 3, 4} (and per-slot context) using the Phase 2 model-choice; soak-test; lock the final config.
+6. **DSPy end-to-end** — point `DSPY_RLM_LM` at the endpoint and run `summarize_one.py`; confirm the RLM inner loop completes against the local model.
+
+---
+
+## Open questions & risks
+
+1. **VRAM under system contention** — the core reason for staging. Phase 1 establishes the real floor; Phase 3 upscales only with hard data. If Phase 1 already OOMs, fallbacks are: KV type `q4_0`, smaller quant (`UD-Q2_K_XL`), or partial offload (`-ngl` < 999).
+2. **`-c` / `--parallel` semantics** — flagged for verification, not assumed (see above).
+3. **MTP drafter resolution via `-hf`** — card says auto-discovered; verify in server log at Phase 2.
+4. **Profiling workload fidelity** — Phase 1 uses synthetic prompts; Phase 2+ replay of `runs/calls/*.jsonl` is the trustworthy signal. Until then, absolute numbers are indicative, not final.
+5. **Sampling defaults** — card recommends `temp=1.0/top_p=0.95/top_k=64`, but sub-LM grounding likely wants lower temperature. **Left to DSPy per-call config**; the server ships defaults and does not override client sampling params.
+6. **Thinking mode** — resolved: **OFF**, via prompt-side contract (no `<|think|>`). Documented as a hard dependency on the TraceDigest program config.
+
+---
+
+## Assumptions (stated)
+
+- The endpoint is **general-purpose OpenAI-compatible**, but its design is driven by the TraceDigest `DSPY_RLM_LM` role — a text-only, many-short-calls, code-centric workload.
+- **Text-only.** Multimodal (image/audio) build is out of scope; revisited only if a bigger GPU or a genuine multimodal need appears.
+- **Thinking is OFF** for this endpoint's intended use, enforced by omitting `<|think|>` (E2B-specific clean disablement).
+- **Platform is Windows + NVIDIA CUDA** (per the working environment); the launcher is Python but assumes a Windows-accessible `llama-server.exe`.
+- VRAM budget figures are **estimates** to be confirmed empirically in Phase 1, not guarantees.
+- No fine-tuning or training happens here; this is a serving-only spec.
