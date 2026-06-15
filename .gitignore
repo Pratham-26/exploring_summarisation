@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# uv / venv
+.venv/
+
+# Stored dataset (too large for git)
+data/
+
+# Experimental run outputs (summaries + call logs; regenerable)
+runs/
+
+# Secrets — NEVER commit
+.env
+
+# Hugging Face cache (if redirected here)
+.cache/
+
+# OS
+Thumbs.db
+.DS_Store
