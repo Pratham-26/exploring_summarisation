@@ -48,3 +48,16 @@ def test_argv_jinja_off_omits_flag():
 def test_argv_rejects_unknown_phase():
     with pytest.raises(ValueError):
         build_argv("nope", _cfg())
+
+
+def test_argv_reasoning_off_by_default():
+    # thinking-OFF is the endpoint's hard contract; enforced at the server.
+    argv = build_argv("baseline", _cfg())
+    i = argv.index("--reasoning")
+    assert argv[i + 1] == "off"
+
+
+def test_argv_reasoning_can_be_overridden():
+    argv = build_argv("baseline", _cfg(reasoning="on"))
+    i = argv.index("--reasoning")
+    assert argv[i + 1] == "on"

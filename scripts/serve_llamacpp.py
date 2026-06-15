@@ -35,6 +35,7 @@ class ServeConfig:
     kv_type: str
     threads: int
     jinja: bool
+    reasoning: str = "off"
 
     @classmethod
     def from_env(cls) -> "ServeConfig":
@@ -52,6 +53,7 @@ class ServeConfig:
             kv_type=os.environ.get("LLAMA_KV_TYPE", "q8_0"),
             threads=int(os.environ.get("LLAMA_THREADS", "4")),
             jinja=os.environ.get("LLAMA_JINJA", "1") == "1",
+            reasoning=os.environ.get("LLAMA_REASONING", "off"),
         )
 
 
@@ -70,6 +72,7 @@ def build_argv(phase: str, cfg: ServeConfig) -> list[str]:
         "--host", cfg.host,
         "--port", str(cfg.port),
         "-t", str(cfg.threads),
+        "--reasoning", cfg.reasoning,
     ]
     if cfg.jinja:
         argv.append("--jinja")

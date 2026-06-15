@@ -15,7 +15,7 @@
 - **Pivot:** use **`llama.cpp` (`llama-server`)** — the native runtime for GGUF, and the path the model card itself documents. It also ships **MTP (Multi-Token Prediction) speculative-decoding** support, which was a stated reason for choosing llama.cpp.
 - **Hardware reality (the central constraint):** a **6 GB NVIDIA GPU** with **system contention** (the GPU also drives the OS/display, so usable VRAM is < 6 GB). This makes "4-way parallel + MTP + multimodal" infeasible at once and forces a **measurement-driven, staged rollout** rather than a fixed launch config.
 - **Scope refinement:** workload is **text-only** (the RLM sub-LM writes Python to probe traces — no image/audio). Multimodal build is explicitly out of scope for now.
-- **Thinking mode:** **OFF.** For the E2B variant, omitting the `<|think|>` token from the system prompt *fully* disables thinking (unlike the larger Gemma 4 variants, which still emit empty thought tags). This is a prompt-side contract, not a server flag — see "Thinking-OFF contract" below.
+- **Thinking mode:** **OFF**, enforced at the server via `--reasoning off` (the E2B chat template injects `<|think|>` by default, so this flag is required — see the "Thinking-OFF contract" section).
 
 ---
 
@@ -96,7 +96,7 @@ The decision rule and thresholds are **starting points** — revise them once Ph
 
 ### Phase 1 (baseline)
 
-Mirrors the model card's recommended command, with KV quantization added to respect the 6 GB budget:
+Mirrors the model card's recommended command, with KV quantization added to respect the 6 GB budget, and `--reasoning off` to enforce the thinking-OFF contract at the server (see that section):
 
 ```
 llama-server \
@@ -105,39 +105,43 @@ llama-server \
   -c 32768 --parallel 2 \
   --cache-type-k q8_0 --cache-type-v q8_0 \
   --host 127.0.0.1 --port 8080 \
+  --reasoning off \
   --jinja -t 4
 ```
 
 ### Phase 2 (delta only)
 
-Add speculative decoding (drafter is auto-discovered from `-hf` per the card; no `--model-draft`):
+Add speculative decoding (drafter is auto-discovered from `-hf` per the card; no `--model-draft`). `--reasoning off` is kept:
 
 ```
   --spec-type draft-mtp --spec-draft-n-max 4
 ```
 
-### Flags to verify at implementation time
+### Flags verified at implementation time (Task 8)
 
-> Per the project's "don't claim correctness you haven't verified" rule, the following are **flagged for verification** against the installed `llama.cpp` version, not asserted here:
+> Per the project's "don't claim correctness you haven't verified" rule, these were flagged for verification and are now resolved against llama.cpp b9637:
 
-- **`-c` / `--ctx-size` semantics with `--parallel > 1`** — is `-c` the *total* KV budget split across slots, or *per-slot*? (Affects the number to pass.) Confirm from `llama-server --help` and a runtime check.
-- **`-t` / `--threads** — sensible CPU-thread budget for the host (default of 4 above is a placeholder).
-- **MTP drafter resolution via `-hf`** — the card says it is auto-discovered; confirm by checking the server log for a drafter-load line on Phase 2 startup.
-- **`--jinja` + the Gemma 4 E2B chat template** — confirm correct chat formatting (system/user/assistant roles, no `<|think|>` injected).
-
-If any flag differs in the installed version, the launcher (below) is updated and the change recorded here.
+- **`-c` / `--ctx-size` with `--parallel > 1` — RESOLVED.** `-c` is the *total* KV budget split across slots. Smoke-test log with `-c 32768 --parallel 2` showed `new slot, n_ctx = 16384` × 2. So per-slot context = `ctx_total / parallel`.
+- **`-t` / `--threads`** — left at 4 (host has ample CPU; not a bottleneck since inference is GPU-bound on this small model).
+- **`--jinja` + the Gemma 4 E2B chat template — RESOLVED (with a surprise).** The default template **injects `<|think|>` into the system turn** (`init: chat template, thinking = 1`), so "omit the token from the prompt" was *insufficient*. Fixed by enforcing **`--reasoning off`** at the server, which yields `thinking = 0` and clean non-empty completions (verified: `finish_reason=stop`, no `reasoning_content`, 22 completion tokens for a one-line-code task).
+- **MTP drafter resolution via `-hf`** — still to confirm at Phase 2 startup (Task 10).
 
 ---
 
 ## Thinking-OFF contract
 
-For the **E2B variant**, thinking is **fully disabled** by omitting the `<|think|>` token from the system prompt. (For larger Gemma 4 variants, the token's absence still leaves empty `<|channel>thought\n<channel|>` tags; E2B does not — per the card.)
+Thinking is **OFF** for this endpoint, enforced **at the server** as the primary mechanism, with prompt-side checks as defense-in-depth.
 
-This makes "thinking OFF" a **prompt-side contract**, enforced in three places:
+**Primary enforcement — server flag (verified working in Task 8):**
 
-1. **Launcher (`serve_llamacpp.py`)** — does not pass any thinking-related flag; the default chat template (via `--jinja`) does not inject `<|think|>`.
-2. **Profiler (`profile_endpoint.py`)** — canned prompts and replayed call logs must not contain `<|think|>`.
-3. **DSPy config** — the TraceDigest RLM sub-LM system prompt must not include `<|think|>`. This is owned by the TraceDigest program config, not this endpoint spec, but is called out here as a hard dependency.
+- The launcher passes **`--reasoning off`** (configurable via `LLAMA_REASONING`, default `off`). This is necessary because the Gemma 4 E2B chat template (loaded via `--jinja`) **injects `<|think|>` into the system turn by default** (`init: chat template, thinking = 1`), so merely omitting the token from the request prompt is *not* sufficient. With `--reasoning off`, the server reports `thinking = 0` and produces clean non-empty completions with no `reasoning_content`.
+
+**Defense-in-depth — prompt side:**
+
+1. **Profiler (`profile_endpoint.py`)** — canned prompts and replayed call logs must not contain `<|think|>` (unit-tested: `test_canned_prompts_have_no_think_token`).
+2. **DSPy config** — the TraceDigest RLM sub-LM system prompt must not include `<|think|>`. Owned by the TraceDigest program config; called out here as a hard dependency.
+
+If a later phase wants thinking on, flip `LLAMA_REASONING=on` in `.env` and restart — no code change or DSPy edit required. (For E2B specifically, the token's presence is what enables thinking; the larger variants would additionally emit empty thought tags.)
 
 If a later phase wants thinking on, it is enabled purely by adding the token on the DSPy side — no server restart required.
 
