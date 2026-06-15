@@ -145,6 +145,16 @@ RTX 4050 Laptop + CUDA 12.4 build, `UD-Q4_K_XL`, `-c 32768 --parallel 2`, KV `q8
 | MTP | **on** (`--phase mtp` → `--spec-type draft-mtp --spec-draft-n-max 4`) |
 | Launch | `scripts/serve_llamacpp.py --phase mtp` (foreground) or `scripts/serve-detached.ps1 -Phase mtp -Parallel 3` (backgrounded, tool-safe) |
 
+### Task 12 — DSPy integration check
+
+`scripts/check_dspy_endpoint.py` builds a `dspy.LM` directly against the local endpoint and runs a code-generation prediction (1 serial + 3 concurrent). **Result: PASS** — clean code returned, no thinking markers, 3/3 concurrent calls succeeded.
+
+**Findings:**
+
+1. **llama-server ignores the model-name string** in the request body — it serves whatever GGUF is loaded. So the existing `DSPY_RLM_LM` value (`openai/glm-4.5-air`) works as-is against the local base URL; only `OPENAI_BASE_URL`/`DSPY_API_BASE` needs to point at `127.0.0.1:8080/v1`. Convenient for swapping the RLM driver to local without renaming anything.
+2. **Routing limitation blocks the full `summarize_one.py` run (follow-up, out of this plan's scope):** `tracedigest/config.py:42` routes *all* `openai/*` models through a single `DSPY_API_BASE`. Setting it to local would also misroute the hosted Stage-2 rephrase model. To run the full pipeline with **RLM-local + rephrase-hosted**, `tracedigest.config` needs **per-role base URLs** (e.g. `DSPY_RLM_API_BASE` vs `DSPY_REPHRASE_API_BASE`). Tracked as a follow-up; the endpoint itself is ready.
+3. **Model-capability caveat for the full RLM loop:** the RLM inner loop makes many structured-output / code-probing calls. Whether the 2.3B Gemma E2B (no thinking) follows that structured format reliably enough for the full RLM is unverified — the focused check used plain code-gen, not RLM-style structured extraction. A real `summarize_one.py` run (after finding #2 is fixed) is the test that answers this.
+
 ---
 
 ## llama-server invocation
