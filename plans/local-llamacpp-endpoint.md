@@ -90,6 +90,20 @@ These are estimates to be confirmed empirically in Phase 1; they drive the KV-ca
 
 The decision rule and thresholds are **starting points** — revise them once Phase 1 data is in hand.
 
+### Phase 1 results (Task 9, baseline, no MTP, 2 slots)
+
+RTX 4050 Laptop + CUDA 12.4 build, `UD-Q4_K_XL`, `-c 32768 --parallel 2`, KV `q8_0`, `--reasoning off`. Canned RLM-style prompts, `max_tokens=400`:
+
+| metric | serial (c=1) | load (c=2) |
+|---|---|---|
+| throughput | 163 tok/s | 253 tok/s |
+| TTFT p50 / p95 | 0.10s / 0.12s | 0.19s / 0.23s |
+| latency p50 / p95 | 2.24s / 4.30s | 2.66s / 4.87s |
+| requests ok / failed | 3 / 0 | 6 / 0 |
+| **VRAM peak** | **4154 MiB / 6141** | **4154 MiB / 6141** |
+
+**Go/no-go for Phase 2:** **GO.** 0 failures; headroom = 6141 − 4154 ≈ **1990 MiB**, against a ~1.3 GB MTP drafter need. Tight under load but feasible; the partial-offload fallback (`-ngl < 999`) is ready if Phase 2 OOMs. Concurrency-2 yields ~1.55× serial throughput for modest latency cost — good scaling on the small model.
+
 ---
 
 ## llama-server invocation
